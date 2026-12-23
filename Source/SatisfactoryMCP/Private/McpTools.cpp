@@ -56,6 +56,11 @@
 #include "FGTrainDockingRules.h"
 #include "FGLocomotive.h"
 #include "FGRailroadVehicle.h"
+#include "FGSaveSystem.h"
+#include "FGSaveSession.h"
+#include "FGSaveManagerInterface.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "TimerManager.h"
 
 namespace
 {
@@ -2795,10 +2800,460 @@ FMcpToolResult ToolSetPhase(const TSharedPtr<FJsonObject>& Args)
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
+	FString SerializeJsonObj(const TSharedRef<FJsonObject>& Obj)
+	{
+		FString Out;
+		TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Out);
+		FJsonSerializer::Serialize(Obj, Writer);
+		return Out;
+	}
+
+	FMcpToolResult ToolGetGameInfo()
+	{
+		FString Result;
+		bool bError = false;
+		if (!RunOnGameThread([&Result, &bError]()
+		{
+			UWorld* World = GetGameWorld();
+			if (!World)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"no active game world\"}");
+				return;
+			}
+			const FString MapName = World->GetMapName();
+			UFGSaveSession* SaveSession = UFGSaveSession::Get(World);
+			APlayerController* PC = World->GetFirstPlayerController();
+			const bool bHasPawn = PC && PC->GetPawn() != nullptr;
+			const bool bIsMainMenu = (SaveSession == nullptr) || MapName.Contains(TEXT("Menu"), ESearchCase::IgnoreCase);
+
+			TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
+			Resp->SetStringField(TEXT("mapName"), MapName);
+			Resp->SetNumberField(TEXT("worldTimeSeconds"), World->GetTimeSeconds());
+			Resp->SetBoolField(TEXT("isMainMenu"), bIsMainMenu);
+			Resp->SetBoolField(TEXT("hasPlayerPawn"), bHasPawn);
+			if (SaveSession)
+			{
+				const FSaveHeader& Header = SaveSession->GetLoadedSaveHeader();
+				Resp->SetStringField(TEXT("sessionName"), Header.SessionName);
+				Resp->SetStringField(TEXT("saveName"), Header.SaveName);
+				Resp->SetBoolField(TEXT("isCreative"), Header.IsCreativeModeEnabled);
+				Resp->SetBoolField(TEXT("savePending"), SaveSession->HasSaveGameOperationPending());
+			}
+			else
+			{
+				Resp->SetStringField(TEXT("sessionName"), TEXT(""));
+				Resp->SetStringField(TEXT("saveName"), TEXT(""));
+				Resp->SetBoolField(TEXT("isCreative"), false);
+				Resp->SetBoolField(TEXT("savePending"), false);
+			}
+			Result = SerializeJsonObj(Resp);
+		}))
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+		}
+		return {bError, Result};
+	}
+
+	FMcpToolResult ToolListSaves(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Query;
+		Args->TryGetStringField(TEXT("query"), Query);
+		Query = Query.TrimStartAndEnd();
+		int32 Limit = 30;
+		Args->TryGetNumberField(TEXT("limit"), Limit);
+		Limit = FMath::Clamp(Limit, 1, 200);
+
+		FString Result;
+		bool bError = false;
+		if (!RunOnGameThread([Query, Limit, &Result, &bError]()
+		{
+			UWorld* World = GetGameWorld();
+			if (!World)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"no active game world\"}");
+				return;
+			}
+			UFGSaveSystem* SaveSystem = UFGSaveSystem::Get(World);
+			if (!SaveSystem)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"save system not available\"}");
+				return;
+			}
+
+			TArray<FSaveHeader> Saves = SaveSystem->NativeEnumerateSaveGamesSync();
+			Saves.Sort([](const FSaveHeader& A, const FSaveHeader& B)
+			{
+				return A.SaveDateTime > B.SaveDateTime;
+			});
+
+			TArray<TSharedPtr<FJsonValue>> MatchedArr;
+			int32 TotalMatched = 0;
+			for (const FSaveHeader& H : Saves)
+			{
+				if (!Query.IsEmpty()
+					&& !H.SaveName.Contains(Query, ESearchCase::IgnoreCase)
+					&& !H.SessionName.Contains(Query, ESearchCase::IgnoreCase))
+				{
+					continue;
+				}
+				++TotalMatched;
+				if (MatchedArr.Num() >= Limit)
+				{
+					continue;
+				}
+				TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+				Entry->SetStringField(TEXT("saveName"), H.SaveName);
+				Entry->SetStringField(TEXT("sessionName"), H.SessionName);
+				Entry->SetStringField(TEXT("mapName"), H.MapName);
+				Entry->SetStringField(TEXT("saveTime"), H.SaveDateTime.ToIso8601());
+				Entry->SetNumberField(TEXT("playDurationSeconds"), H.PlayDurationSeconds);
+				Entry->SetBoolField(TEXT("isCreative"), H.IsCreativeModeEnabled);
+				Entry->SetBoolField(TEXT("isModded"), H.IsModdedSave);
+				Entry->SetNumberField(TEXT("saveVersion"), H.SaveVersion);
+				MatchedArr.Add(MakeShared<FJsonValueObject>(Entry));
+			}
+
+			UFGSaveSession* SaveSession = UFGSaveSession::Get(World);
+			const FString MapName = World->GetMapName();
+
+			TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
+			Resp->SetStringField(TEXT("currentMap"), MapName);
+			Resp->SetBoolField(TEXT("isMainMenu"), (SaveSession == nullptr) || MapName.Contains(TEXT("Menu"), ESearchCase::IgnoreCase));
+			Resp->SetStringField(TEXT("currentSession"), SaveSession ? SaveSession->GetLoadedSaveHeader().SessionName : TEXT(""));
+			Resp->SetNumberField(TEXT("totalSaves"), Saves.Num());
+			Resp->SetNumberField(TEXT("totalMatched"), TotalMatched);
+			Resp->SetArrayField(TEXT("saves"), MatchedArr);
+			Result = SerializeJsonObj(Resp);
+		}))
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+		}
+		return {bError, Result};
+	}
+
+	FMcpToolResult ToolLoadSave(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString SaveName;
+		Args->TryGetStringField(TEXT("save_name"), SaveName);
+		SaveName = SaveName.TrimStartAndEnd();
+		SaveName.RemoveFromEnd(TEXT(".sav"), ESearchCase::IgnoreCase);
+
+		FString SessionName;
+		Args->TryGetStringField(TEXT("session_name"), SessionName);
+		SessionName = SessionName.TrimStartAndEnd();
+
+		bool bEnableAGS = false;
+		Args->TryGetBoolField(TEXT("enable_advanced_game_settings"), bEnableAGS);
+
+		if (SaveName.IsEmpty() && SessionName.IsEmpty())
+		{
+			return {true, TEXT("{\"error\":\"provide either save_name or session_name (e.g. session_name: 'MCP Testing')\"}")};
+		}
+
+		FString Result;
+		bool bError = false;
+		if (!RunOnGameThread([SaveName, SessionName, bEnableAGS, &Result, &bError]()
+		{
+			UWorld* World = GetGameWorld();
+			if (!World)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"no active game world\"}");
+				return;
+			}
+			APlayerController* PC = World->GetFirstPlayerController();
+			if (!PC)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"player controller not ready yet; retry in a few seconds\"}");
+				return;
+			}
+			UFGSaveSystem* SaveSystem = UFGSaveSystem::Get(World);
+			if (!SaveSystem)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"save system not available\"}");
+				return;
+			}
+
+			TArray<FSaveHeader> Saves = SaveSystem->NativeEnumerateSaveGamesSync();
+			Saves.Sort([](const FSaveHeader& A, const FSaveHeader& B)
+			{
+				return A.SaveDateTime > B.SaveDateTime;
+			});
+
+			const FSaveHeader* Matched = nullptr;
+			if (!SaveName.IsEmpty())
+			{
+				for (const FSaveHeader& H : Saves)
+				{
+					if (H.SaveName.Equals(SaveName, ESearchCase::IgnoreCase))
+					{
+						Matched = &H;
+						break;
+					}
+				}
+				if (!Matched)
+				{
+					for (const FSaveHeader& H : Saves)
+					{
+						if (H.SaveName.Contains(SaveName, ESearchCase::IgnoreCase))
+						{
+							Matched = &H;
+							break;
+						}
+					}
+				}
+			}
+			else
+			{
+				for (const FSaveHeader& H : Saves)
+				{
+					if (H.SessionName.Equals(SessionName, ESearchCase::IgnoreCase))
+					{
+						Matched = &H;
+						break;
+					}
+				}
+				if (!Matched)
+				{
+					for (const FSaveHeader& H : Saves)
+					{
+						if (H.SessionName.Contains(SessionName, ESearchCase::IgnoreCase)
+							|| H.SaveName.Contains(SessionName, ESearchCase::IgnoreCase))
+						{
+							Matched = &H;
+							break;
+						}
+					}
+				}
+			}
+
+			if (!Matched)
+			{
+				bError = true;
+				TSharedRef<FJsonObject> Err = MakeShared<FJsonObject>();
+				Err->SetStringField(TEXT("error"), TEXT("no matching save found"));
+				Err->SetStringField(TEXT("requestedSaveName"), SaveName);
+				Err->SetStringField(TEXT("requestedSessionName"), SessionName);
+				Err->SetNumberField(TEXT("availableSaveCount"), Saves.Num());
+				Result = SerializeJsonObj(Err);
+				return;
+			}
+
+			const FSaveHeader HeaderCopy = *Matched;
+			FLoadSaveFileParameters Params;
+			Params.bEnableAdvancedGameSettings = bEnableAGS;
+
+			USessionMigrationSequence* Seq = SaveSystem->LoadSaveFile(HeaderCopy, Params, PC);
+			if (!Seq)
+			{
+				bError = true;
+				TSharedRef<FJsonObject> Err = MakeShared<FJsonObject>();
+				Err->SetStringField(TEXT("error"), TEXT("UFGSaveSystem::LoadSaveFile returned null"));
+				Err->SetStringField(TEXT("saveName"), HeaderCopy.SaveName);
+				Err->SetStringField(TEXT("sessionName"), HeaderCopy.SessionName);
+				Result = SerializeJsonObj(Err);
+				return;
+			}
+
+			TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
+			Resp->SetBoolField(TEXT("ok"), true);
+			Resp->SetBoolField(TEXT("loading"), true);
+			Resp->SetStringField(TEXT("saveName"), HeaderCopy.SaveName);
+			Resp->SetStringField(TEXT("sessionName"), HeaderCopy.SessionName);
+			Resp->SetStringField(TEXT("mapName"), HeaderCopy.MapName);
+			Resp->SetStringField(TEXT("saveTime"), HeaderCopy.SaveDateTime.ToIso8601());
+			Resp->SetBoolField(TEXT("isCreative"), HeaderCopy.IsCreativeModeEnabled);
+			Resp->SetStringField(TEXT("note"), TEXT("Save load initiated; poll get_game_info until isMainMenu is false and hasPlayerPawn is true."));
+			Result = SerializeJsonObj(Resp);
+		}))
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+		}
+		return {bError, Result};
+	}
+
+	struct FMcpSaveWaitState
+	{
+		std::atomic<bool> bDone{false};
+		bool bSuccess{false};
+		FString ErrorMessage;
+	};
+
+	FMcpToolResult ToolSaveGame(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString RequestedName;
+		Args->TryGetStringField(TEXT("save_name"), RequestedName);
+		RequestedName = RequestedName.TrimStartAndEnd();
+		RequestedName.RemoveFromEnd(TEXT(".sav"), ESearchCase::IgnoreCase);
+
+		bool bWait = true;
+		Args->TryGetBoolField(TEXT("wait"), bWait);
+
+		TSharedRef<FMcpSaveWaitState> WaitState = MakeShared<FMcpSaveWaitState>();
+		FString TargetSaveName;
+		FString SessionName;
+		FString InitError;
+
+		if (!RunOnGameThread([RequestedName, WaitState, &TargetSaveName, &SessionName, &InitError]()
+		{
+			UWorld* World = GetGameWorld();
+			if (!World)
+			{
+				InitError = TEXT("no active game world");
+				return;
+			}
+			UFGSaveSession* SaveSession = UFGSaveSession::Get(World);
+			if (!SaveSession)
+			{
+				InitError = TEXT("no active save session (game appears to be on the main menu)");
+				return;
+			}
+			if (SaveSession->HasSaveGameOperationPending())
+			{
+				InitError = TEXT("a save operation is already in progress; retry in a few seconds");
+				return;
+			}
+
+			const FSaveHeader& LoadedHeader = SaveSession->GetLoadedSaveHeader();
+			SessionName = LoadedHeader.SessionName;
+
+			if (!RequestedName.IsEmpty())
+			{
+				TargetSaveName = RequestedName;
+			}
+			else if (!SessionName.IsEmpty())
+			{
+				TargetSaveName = UFGSaveSystem::SanitizeSaveName(SessionName);
+			}
+			else
+			{
+				TargetSaveName = TEXT("MCP_Testing");
+			}
+
+			if (!UFGSaveSystem::IsValidSaveName(TargetSaveName))
+			{
+				InitError = FString::Printf(TEXT("invalid save name: %s"), *TargetSaveName);
+				return;
+			}
+
+			FOnSaveGameComplete CompleteDelegate;
+			CompleteDelegate.BindLambda([WaitState](bool bInSuccess, const FText& InError, void*)
+			{
+				WaitState->bSuccess = bInSuccess;
+				WaitState->ErrorMessage = InError.ToString();
+				WaitState->bDone.store(true);
+			});
+
+			SaveSession->SaveGame(TargetSaveName, CompleteDelegate, nullptr);
+		}))
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout starting save\"}")};
+		}
+
+		if (!InitError.IsEmpty())
+		{
+			TSharedRef<FJsonObject> Err = MakeShared<FJsonObject>();
+			Err->SetBoolField(TEXT("ok"), false);
+			Err->SetStringField(TEXT("error"), InitError);
+			return {true, SerializeJsonObj(Err)};
+		}
+
+		if (bWait)
+		{
+			const double Start = FPlatformTime::Seconds();
+			while (!WaitState->bDone.load() && (FPlatformTime::Seconds() - Start) < 30.0)
+			{
+				FPlatformProcess::Sleep(0.05f);
+			}
+		}
+
+		const bool bCompleted = WaitState->bDone.load();
+		const bool bOk = bWait ? (bCompleted && WaitState->bSuccess) : true;
+
+		TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
+		Resp->SetBoolField(TEXT("ok"), bOk);
+		Resp->SetBoolField(TEXT("saved"), bCompleted && WaitState->bSuccess);
+		Resp->SetBoolField(TEXT("completed"), bCompleted);
+		Resp->SetStringField(TEXT("saveName"), TargetSaveName);
+		Resp->SetStringField(TEXT("sessionName"), SessionName);
+		if (bWait && !bCompleted)
+		{
+			Resp->SetStringField(TEXT("error"), TEXT("save still in progress after 30s; check get_game_info.savePending"));
+		}
+		else if (!WaitState->ErrorMessage.IsEmpty())
+		{
+			Resp->SetStringField(TEXT("error"), WaitState->ErrorMessage);
+		}
+		return {!bOk, SerializeJsonObj(Resp)};
+	}
+
+	FMcpToolResult ToolQuitGame(const TSharedPtr<FJsonObject>& Args)
+	{
+		bool bSaveFirst = false;
+		Args->TryGetBoolField(TEXT("save_first"), bSaveFirst);
+
+		FString SavedName;
+		if (bSaveFirst)
+		{
+			const FMcpToolResult SaveRes = ToolSaveGame(Args);
+			if (SaveRes.bIsError)
+			{
+				return {true, FString::Printf(TEXT("{\"error\":\"save_first failed; quit aborted\",\"saveResult\":%s}"), *SaveRes.Text)};
+			}
+			const TSharedPtr<FJsonObject> SaveObj = ParseArgs(SaveRes.Text);
+			if (SaveObj.IsValid())
+			{
+				SaveObj->TryGetStringField(TEXT("saveName"), SavedName);
+			}
+		}
+
+		FString Result;
+		bool bError = false;
+		if (!RunOnGameThread([bSaveFirst, SavedName, &Result, &bError]()
+		{
+			UWorld* World = GetGameWorld();
+			if (!World)
+			{
+				bError = true;
+				Result = TEXT("{\"error\":\"no active game world\"}");
+				return;
+			}
+			TWeakObjectPtr<UWorld> WeakWorld(World);
+			FTimerHandle QuitTimer;
+			World->GetTimerManager().SetTimer(QuitTimer, [WeakWorld]()
+			{
+				if (UWorld* W = WeakWorld.Get())
+				{
+					APlayerController* PC = W->GetFirstPlayerController();
+					UKismetSystemLibrary::QuitGame(W, PC, EQuitPreference::Quit, false);
+				}
+			}, 0.25f, false);
+
+			TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
+			Resp->SetBoolField(TEXT("ok"), true);
+			Resp->SetBoolField(TEXT("quitting"), true);
+			Resp->SetBoolField(TEXT("savedFirst"), bSaveFirst);
+			if (!SavedName.IsEmpty())
+			{
+				Resp->SetStringField(TEXT("saveName"), SavedName);
+			}
+			Result = SerializeJsonObj(Resp);
+		}))
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+		}
+		return {bError, Result};
+	}
+
 FString FMcpTools::GetToolsListJson()
 {
 	static const TCHAR* ToolsJsonA = LR"json([
-	{"name":"get_game_info","description":"Current map name and world time.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"get_game_info","description":"Current map name, world time, isMainMenu, hasPlayerPawn, sessionName, saveName, isCreative, and savePending.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"get_player_state","description":"Player position (meters), yaw, health, velocity.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"list_buildables","description":"List built machines/structures with class and location. Args: max (int, default 100).","inputSchema":{"type":"object","properties":{"max":{"type":"integer"}}}},
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
@@ -2832,7 +3287,11 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonRailroad = LR"json(
 	,{"name":"list_trains","description":"List all trains on the railroad network: train name, self-driving status, vehicles, current stop, and configured timetable stops with rules and wait durations. Args: limit (default 50).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"set_train_timetable","description":"Configure timetable and self-driving status of a train. Target train by train_name or near locomotive coords. Stops: array of { station_name, near_x/y/z, rule ('once'|'full'), duration (seconds) }. Toggle self_driving (bool).","inputSchema":{"type":"object","properties":{"train_name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"self_driving":{"type":"boolean"},"stops":{"type":"array","items":{"type":"object","properties":{"station_name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"rule":{"type":"string","enum":["once","full"]},"duration":{"type":"number"}}}}}}},
-	{"name":"set_train_self_driving","description":"Enable or disable self-driving for a specific train by name. Args: train_name (string), enabled (bool, default true).","inputSchema":{"type":"object","properties":{"train_name":{"type":"string"},"enabled":{"type":"boolean"}},"required":["train_name"]}}
+	{"name":"set_train_self_driving","description":"Enable or disable self-driving for a specific train by name. Args: train_name (string), enabled (bool, default true).","inputSchema":{"type":"object","properties":{"train_name":{"type":"string"},"enabled":{"type":"boolean"}},"required":["train_name"]}},
+	{"name":"list_saves","description":"List local save games sorted newest-first (works on the Main Menu and in-game). Args: query (optional substring matching saveName or sessionName, e.g. 'MCP Testing'), limit (default 30).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}},
+	{"name":"load_save","description":"Load a local save game directly from the Main Menu or while in another save. Pass session_name (e.g. 'MCP Testing') to load the newest save in that session, or save_name for a specific file. Poll get_game_info until isMainMenu is false and hasPlayerPawn is true.","inputSchema":{"type":"object","properties":{"save_name":{"type":"string"},"session_name":{"type":"string"},"enable_advanced_game_settings":{"type":"boolean"}}}},
+	{"name":"save_game","description":"Save the currently loaded game via UFGSaveSession::SaveGame and wait for completion. Args: save_name (optional; defaults to current session name), wait (bool, default true).","inputSchema":{"type":"object","properties":{"save_name":{"type":"string"},"wait":{"type":"boolean"}}}},
+	{"name":"quit_game","description":"Cleanly exit Satisfactory so a new mod build can be deployed remotely. Args: save_first (bool, default false), save_name (optional save name when save_first is true).","inputSchema":{"type":"object","properties":{"save_first":{"type":"boolean"},"save_name":{"type":"string"}}}}
 )json";
 	FString BStr = FString(ToolsJsonB).TrimEnd();
 	if (BStr.EndsWith(TEXT("]"))) {
@@ -2847,18 +3306,7 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 
 	if (ToolName == TEXT("get_game_info"))
 	{
-		FString Result;
-		if (!RunOnGameThread([&Result]()
-			{
-				UWorld* World = GetGameWorld();
-				Result = World
-					? FString::Printf(TEXT("{\"mapName\":\"%s\",\"worldTimeSeconds\":%.1f}"), *World->GetMapName(), World->GetTimeSeconds())
-					: FString(TEXT("{\"error\":\"no active game world\"}"));
-			}))
-		{
-			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
-		}
-		return {false, Result};
+		return ToolGetGameInfo();
 	}
 	if (ToolName == TEXT("get_player_state"))
 	{
@@ -2969,6 +3417,22 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_train_self_driving"))
 	{
 		return ToolSetTrainSelfDriving(Args);
+	}
+	if (ToolName == TEXT("list_saves"))
+	{
+		return ToolListSaves(Args);
+	}
+	if (ToolName == TEXT("load_save"))
+	{
+		return ToolLoadSave(Args);
+	}
+	if (ToolName == TEXT("save_game"))
+	{
+		return ToolSaveGame(Args);
+	}
+	if (ToolName == TEXT("quit_game"))
+	{
+		return ToolQuitGame(Args);
 	}
 
 	FMcpToolResult Unknown;
